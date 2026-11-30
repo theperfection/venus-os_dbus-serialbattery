@@ -116,6 +116,23 @@ def get_bool_from_config(group: str, option: str) -> bool:
     return config[group].get(option, "False").lower() == "true"
 
 
+def parse_publish_charge_control_limits(value) -> bool:
+    """
+    Parse PUBLISH_CHARGE_CONTROL_LIMITS fail-safe: only an explicit "False" disables publishing.
+    A missing, empty or invalid value keeps the standard behaviour (True); an invalid value is reported.
+
+    :param value: Raw config value or None
+    :return: True to publish the standard charge control limits
+    """
+    if value is None or str(value).strip() == "":
+        return True
+    normalized = str(value).strip().lower()
+    if normalized not in ("true", "false"):
+        errors_in_config.append(f"Invalid value '{value}' for option 'PUBLISH_CHARGE_CONTROL_LIMITS'. Use True or False.")
+        return True
+    return normalized == "true"
+
+
 def get_float_from_config(group: str, option: str, default_value: float = 0) -> float:
     """
     Get a float value from the config file.
@@ -193,6 +210,12 @@ Defines the maximum charge current that the battery can accept.
 MAX_BATTERY_DISCHARGE_CURRENT: float = get_float_from_config("DEFAULT", "MAX_BATTERY_DISCHARGE_CURRENT")
 """
 Defines the maximum discharge current that the battery can deliver.
+"""
+
+# --------- Publish charge control limits ---------
+PUBLISH_CHARGE_CONTROL_LIMITS: bool = parse_publish_charge_control_limits(config["DEFAULT"].get("PUBLISH_CHARGE_CONTROL_LIMITS"))
+"""
+If False, the charge control limits are published only under /Diagnostics/Calculated/ (monitor-only).
 """
 
 # --------- Cell Voltages ---------
