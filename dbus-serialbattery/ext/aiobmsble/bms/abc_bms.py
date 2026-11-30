@@ -12,20 +12,18 @@ from bleak.backends.characteristic import BleakGATTCharacteristic
 from bleak.backends.device import BLEDevice
 from bleak.uuids import normalize_uuid_str
 
-from aiobmsble import BMSDp, BMSInfo, BMSSample, MatcherPattern
+from aiobmsble import BMSConfig, BMSDp, BMSInfo, BMSSample, MatcherPattern
 from aiobmsble.basebms import BaseBMS, b2str, crc8
 
 
 class BMS(BaseBMS):
     """ABC BMS implementation."""
 
-    INFO: BMSInfo = {
-        "default_manufacturer": "Chunguang Song",
-        "default_model": "ABC-BMS",
-    }
+    INFO: BMSInfo = {"manufacturer": "Chunguang Song", "model": "ABC-BMS"}
     _HEAD_CMD: Final[int] = 0xEE
     _HEAD_RESP: Final[bytes] = b"\xcc"
     _INFO_LEN: Final[int] = 0x14
+    _MAX_CELL: Final[int] = 32
     _EXP_REPLY: Final[dict[int, set[int]]] = {  # wait for these replies
         0xC0: {0xF1},
         0xC1: {0xF0, 0xF2},
@@ -59,12 +57,11 @@ class BMS(BaseBMS):
     def __init__(
         self,
         ble_device: BLEDevice,
-        keep_alive: bool = True,
-        secret: str = "",
+        config: BMSConfig | None = None,
         logger_name: str = "",
     ) -> None:
         """Initialize private BMS members."""
-        super().__init__(ble_device, keep_alive, secret, logger_name)
+        super().__init__(ble_device, config, logger_name)
         self._msg: dict[int, bytes] = {}
         self._exp_reply: set[int] = set()
 
@@ -72,11 +69,11 @@ class BMS(BaseBMS):
     def matcher_dict_list() -> list[MatcherPattern]:
         """Provide BluetoothMatcher definition."""
         return [
-            {
-                "local_name": pattern,
-                "service_uuid": normalize_uuid_str("fff0"),
-                "connectable": True,
-            }
+            MatcherPattern(
+                local_name=pattern,
+                service_uuid=normalize_uuid_str("fff0"),
+                connectable=True,
+            )
             for pattern in ("ABC-*", "SOK-*", "NB-*", "Hoover")
         ]
 
@@ -103,9 +100,7 @@ class BMS(BaseBMS):
         info.update({"model": b2str(self._msg[0xF1][2:-1])})
         return info
 
-    def _notification_handler(
-        self, _sender: BleakGATTCharacteristic, data: bytearray
-    ) -> None:
+    def _notification_handler(self, _sender: BleakGATTCharacteristic, data: bytearray) -> None:
         """Handle the RX characteristics notify event (new data arrives)."""
         self._log.debug("RX BLE data: %s", data)
 
@@ -121,7 +116,10 @@ class BMS(BaseBMS):
             return
 
         if data[1] == 0xF4 and 0xF4 in self._msg:
-            # expand cell voltage frame with all parts
+            # each part holds 4 cells, only accept the consecutive next part
+            if data[2] != len(self._msg[0xF4]) // 4 or data[2] > BMS._MAX_CELL:
+                self._log.debug("unexpected cell index %i", data[2])
+                return
             self._msg[0xF4] = bytes(self._msg[0xF4][:-2] + data[2:])
         else:
             self._msg[data[1]] = bytes(data)

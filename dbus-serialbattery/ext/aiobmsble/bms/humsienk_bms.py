@@ -11,7 +11,17 @@ from bleak.backends.characteristic import BleakGATTCharacteristic
 from bleak.backends.device import BLEDevice
 from bleak.uuids import normalize_uuid_str
 
-from aiobmsble import BMSDp, BMSInfo, BMSSample, MatcherPattern, TempSensor
+from aiobmsble import (
+    BMSConfig,
+    BMSDp,
+    BMSInfo,
+    BMSLimits,
+    BMSSample,
+    Limit,
+    LimitDp,
+    MatcherPattern,
+    TempSensor,
+)
 from aiobmsble.basebms import BaseBMS, b2str, crc_sum
 
 
@@ -22,13 +32,12 @@ class BMS(BaseBMS):
     the full register map, frame format, and bit-level field definitions.
     """
 
-    INFO: BMSInfo = {
-        "default_manufacturer": "Humsienk",
-        "default_model": "BMC",
-    }
+    INFO: BMSInfo = {"manufacturer": "Humsienk", "model": "BMC"}
     _HEAD: Final[bytes] = b"\xaa"  # beginning of frame
     _MIN_LEN: Final[int] = 5  # minimal frame len
-    _ALARM_MASK: Final[int] = 0xFF7F7F7F  # exclude MOSFET, balance status bits
+    _ALARM_MASK: Final[int] = (
+        0xFF7F7F7F  # bits 7, 15, 23 are chrg FET, heater, dischrg FET
+    )
     _FIELDS: Final[tuple[BMSDp, ...]] = (
         BMSDp("voltage", 3, 4, False, lambda x: x / 1000, 0x21),
         BMSDp("current", 7, 4, True, lambda x: x / 1000, 0x21),
@@ -38,21 +47,38 @@ class BMS(BaseBMS):
         BMSDp("design_capacity", 17, 4, False, lambda x: round(x / 1000), 0x21),
         BMSDp("cycles", 21, 2, False, idx=0x21),
         BMSDp("chrg_mosfet", 7, 1, False, lambda x: bool(x & 0x80), 0x20),
+        BMSDp("heater", 8, 1, False, lambda x: bool(x & 0x80), 0x20),
         BMSDp("dischrg_mosfet", 9, 1, False, lambda x: bool(x & 0x80), 0x20),
-        BMSDp("balancer", 8, 1, False, lambda x: bool(x & 0x80), 0x20),
+        BMSDp("balancer", 11, 3, False, idx=0x20),  # bit 0 = cell 1
         BMSDp("problem_code", 7, 4, False, lambda x: x & BMS._ALARM_MASK, 0x20),
+    )
+    # offsets within the 0x58 configuration payload, temperatures in deciKelvin
+    _LIMIT_FIELDS: Final[tuple[LimitDp, ...]] = (
+        LimitDp(Limit.CELL_OVP, "trip", 4, scale=0.001),
+        LimitDp(Limit.CELL_OVP, "release", 6, scale=0.001),
+        LimitDp(Limit.CELL_UVP, "trip", 10, scale=0.001),
+        LimitDp(Limit.CELL_UVP, "release", 12, scale=0.001),
+        LimitDp(Limit.CHARGE_OCP, "trip", 16, scale=0.1),
+        LimitDp(Limit.DISCHARGE_OCP, "trip", 20, scale=0.1),  # level 1
+        LimitDp(Limit.CHARGE_OTP, "trip", 28, scale=0.1, offset=273.1),
+        LimitDp(Limit.CHARGE_OTP, "release", 30, scale=0.1, offset=273.1),
+        LimitDp(Limit.CHARGE_UTP, "trip", 32, scale=0.1, offset=273.1),
+        LimitDp(Limit.CHARGE_UTP, "release", 34, scale=0.1, offset=273.1),
+        LimitDp(Limit.DISCHARGE_OTP, "trip", 36, scale=0.1, offset=273.1),
+        LimitDp(Limit.DISCHARGE_OTP, "release", 38, scale=0.1, offset=273.1),
+        LimitDp(Limit.DISCHARGE_UTP, "trip", 40, scale=0.1, offset=273.1),
+        LimitDp(Limit.DISCHARGE_UTP, "release", 42, scale=0.1, offset=273.1),
     )
     _CMDS: Final = frozenset({b"\x20", b"\x21", b"\x22"})
 
     def __init__(
         self,
         ble_device: BLEDevice,
-        keep_alive: bool = True,
-        secret: str = "",
+        config: BMSConfig | None = None,
         logger_name: str = "",
     ) -> None:
         """Initialize private BMS members."""
-        super().__init__(ble_device, keep_alive, secret, logger_name)
+        super().__init__(ble_device, config, logger_name)
         self._msg: dict[int, bytes] = {}
         self._valid_reply: int = 0x00
 
@@ -65,7 +91,7 @@ class BMS(BaseBMS):
                 "service_uuid": BMS.uuid_services()[0],
                 "connectable": True,
             }
-            for pattern in ("HS*", "ECO????")
+            for pattern in ("HS*", "ECO????", "DCH????")
         ]
 
     @staticmethod
@@ -91,6 +117,13 @@ class BMS(BaseBMS):
             "model": b2str(self._msg[0x11][3:-2]),
             "hw_version": b2str(self._msg[0xF5][3:-2]),
         }
+
+    async def _fetch_limits(self) -> BMSLimits:
+        """Fetch the thresholds (0x58 configuration frame)."""
+        await self._await_msg(BMS._cmd(b"\x58"))
+        return BMS._decode_limits(
+            self._msg[0x58][3:-2], BMS._LIMIT_FIELDS, byteorder="little"
+        )
 
     async def _init_connection(
         self, char_notify: BleakGATTCharacteristic | int | str | None = None
@@ -146,6 +179,7 @@ class BMS(BaseBMS):
 
     async def _async_update(self) -> BMSSample:
         """Update battery status information."""
+        self._msg.clear()
         for cmd in BMS._CMDS:
             await self._await_msg(BMS._cmd(cmd))
 
@@ -161,7 +195,8 @@ class BMS(BaseBMS):
             start=23,
             size=1,
             byteorder="little",
-            types=(TempSensor.T.MOSFET,),
+            types=(TempSensor.T.CELL,) * 4
+            + (TempSensor.T.MOSFET, TempSensor.T.AMBIENT),
         )
 
         # Add problem for cell disconnect bitmap
