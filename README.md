@@ -52,6 +52,7 @@ See this checklist, if you want to [add a new BMS](https://mr-manuel.github.io/v
   * `/Info/MaxChargeVoltage`
   * `/Info/BatteryLowVoltage`
   * `/Info/ChargeRequest` (not implemented in dbus-serialbattery)
+* With `PUBLISH_CHARGE_CONTROL_LIMITS = False` (monitor-only) these limits, and `/Info/MaxChargeCellVoltage`, are published only under `/Diagnostics/Calculated/` instead, so Venus OS does not control chargers and inverters from this battery. This is not a battery protection: use it only if the system has its own adequate protection and does not rely on Venus OS to limit charging or discharging.
 
 For more details on the Victron dbus interface see [the official victron dbus documentation](https://github.com/victronenergy/venus/wiki/dbus)
 

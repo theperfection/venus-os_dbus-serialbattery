@@ -29,6 +29,37 @@ VICTRON_SETTINGS_IFACE_NAME = "com.victronenergy.Settings"
 
 _SENTINEL = object()
 
+# Standard battery paths that Venus OS (SystemCalc, with and without DVCC) and battery
+# aggregators read to control chargers, inverters and solar chargers.
+CHARGE_CONTROL_LIMIT_PATHS = (
+    "/Info/BatteryLowVoltage",
+    "/Info/MaxChargeVoltage",
+    "/Info/MaxChargeCellVoltage",
+    "/Info/MaxChargeCurrent",
+    "/Info/MaxDischargeCurrent",
+)
+# Where the calculated limits are published instead, if PUBLISH_CHARGE_CONTROL_LIMITS is False
+MONITOR_ONLY_LIMITS_PREFIX = "/Diagnostics/Calculated"
+
+
+def charge_control_limit_path(path: str, publish: bool = None) -> str:
+    """
+    Return the D-Bus path a charge control limit is published on.
+
+    With PUBLISH_CHARGE_CONTROL_LIMITS = True (default) this is the standard path itself.
+    With False (monitor-only) the limit is moved from /Info/<Name> to /Diagnostics/Calculated/<Name>,
+    so no consumer that controls charging finds it on the standard path.
+
+    :param path: Standard path, e.g. "/Info/MaxChargeCurrent"
+    :param publish: Override for utils.PUBLISH_CHARGE_CONTROL_LIMITS (used by tests)
+    :return: Path to publish on
+    """
+    if publish is None:
+        publish = utils.PUBLISH_CHARGE_CONTROL_LIMITS
+    if publish or path not in CHARGE_CONTROL_LIMIT_PATHS:
+        return path
+    return MONITOR_ONLY_LIMITS_PREFIX + path[len("/Info") :]
+
 
 def _adjust_temperature(value, adjustment):
     if value is None:
@@ -625,20 +656,26 @@ class DbusHelper:
         self._dbusservice.add_path("/ErrorCode", self.battery.error_code, writeable=True)
         self._dbusservice.add_path("/ConnectionInformation", "")
 
+        if not utils.PUBLISH_CHARGE_CONTROL_LIMITS:
+            logger.warning(
+                "PUBLISH_CHARGE_CONTROL_LIMITS is False (monitor-only): charge control limits are published only under "
+                + f"{MONITOR_ONLY_LIMITS_PREFIX}/. Venus OS will not use this battery to control charging or discharging."
+            )
+
         # Create static battery info
         self._dbusservice.add_path(
-            "/Info/BatteryLowVoltage",
+            charge_control_limit_path("/Info/BatteryLowVoltage"),
             self.battery.min_battery_voltage,
             writeable=True,
         )
         self._dbusservice.add_path(
-            "/Info/MaxChargeVoltage",
+            charge_control_limit_path("/Info/MaxChargeVoltage"),
             self.battery.max_battery_voltage,
             writeable=True,
             gettextcallback=lambda p, v: "{:0.2f}V".format(v),
         )
         self._dbusservice.add_path(
-            "/Info/MaxChargeCellVoltage",
+            charge_control_limit_path("/Info/MaxChargeCellVoltage"),
             (
                 round(self.battery.max_battery_voltage / self.battery.cell_count, 3)
                 if self.battery.max_battery_voltage is not None and self.battery.cell_count is not None
@@ -648,13 +685,13 @@ class DbusHelper:
             gettextcallback=lambda p, v: "{:0.2f}V".format(v),
         )
         self._dbusservice.add_path(
-            "/Info/MaxChargeCurrent",
+            charge_control_limit_path("/Info/MaxChargeCurrent"),
             self.battery.max_battery_charge_current,
             writeable=True,
             gettextcallback=lambda p, v: "{:0.2f}A".format(v),
         )
         self._dbusservice.add_path(
-            "/Info/MaxDischargeCurrent",
+            charge_control_limit_path("/Info/MaxDischargeCurrent"),
             self.battery.max_battery_discharge_current,
             writeable=True,
             gettextcallback=lambda p, v: "{:0.2f}A".format(v),
@@ -1234,11 +1271,11 @@ class DbusHelper:
         self._dbusservice["/System/Temperature4Name"] = utils.TEMPERATURE_4_NAME
 
         # Voltage control
-        self._dbusservice["/Info/BatteryLowVoltage"] = self.battery.min_battery_voltage
-        self._dbusservice["/Info/MaxChargeVoltage"] = (
+        self._dbusservice[charge_control_limit_path("/Info/BatteryLowVoltage")] = self.battery.min_battery_voltage
+        self._dbusservice[charge_control_limit_path("/Info/MaxChargeVoltage")] = (
             round(self.battery.control_voltage + utils.VOLTAGE_DROP, 2) if self.battery.control_voltage is not None else None
         )
-        self._dbusservice["/Info/MaxChargeCellVoltage"] = (
+        self._dbusservice[charge_control_limit_path("/Info/MaxChargeCellVoltage")] = (
             round(self.battery.max_battery_voltage / self.battery.cell_count, 3)
             if self.battery.max_battery_voltage is not None and self.battery.cell_count is not None
             else None
@@ -1249,9 +1286,9 @@ class DbusHelper:
         # or a dead-bus window. The initial value set at add_path() (static configured
         # maximum) stays in place until manage_charge_and_discharge_current() runs.
         if self.battery.control_charge_current is not None:
-            self._dbusservice["/Info/MaxChargeCurrent"] = self.battery.control_charge_current
+            self._dbusservice[charge_control_limit_path("/Info/MaxChargeCurrent")] = self.battery.control_charge_current
         if self.battery.control_discharge_current is not None:
-            self._dbusservice["/Info/MaxDischargeCurrent"] = self.battery.control_discharge_current
+            self._dbusservice[charge_control_limit_path("/Info/MaxDischargeCurrent")] = self.battery.control_discharge_current
 
         # Voltage and charge control info (custom dbus paths)
         self._dbusservice["/Info/ChargeMode"] = self.battery.charge_mode

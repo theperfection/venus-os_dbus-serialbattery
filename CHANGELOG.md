@@ -33,6 +33,7 @@
 * Added: Disable serial starter if not needed by @mr-manuel
 * Added: Generic MQTT BMS by @mr-manuel
 * Added: Health check for batteries which are using the callback by @mr-manuel
+* Added: `PUBLISH_CHARGE_CONTROL_LIMITS` option. The default `True` keeps the current behaviour. `False` (monitor-only) publishes the calculated charge and discharge limits only under `/Diagnostics/Calculated/` instead of `/Info/BatteryLowVoltage`, `/Info/MaxChargeVoltage`, `/Info/MaxChargeCellVoltage`, `/Info/MaxChargeCurrent` and `/Info/MaxDischargeCurrent`, so Venus OS does not use the battery to control chargers and inverters, also without DVCC. Monitor-only is not a battery protection: use it only if the system has its own adequate protection
 * Added: JBD CAN protocol support with https://github.com/mr-manuel/venus-os_dbus-serialbattery/pull/363 by @dmitrych5
 * Added: JBD UP16S series support, including daisy-chaining, with https://github.com/mr-manuel/venus-os_dbus-serialbattery/pull/375 by @dmitrych5
 * Added: JK Inverter BMS - Heating informations with https://github.com/mr-manuel/venus-os_dbus-serialbattery/pull/367 by @BitSeb
