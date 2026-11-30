@@ -398,6 +398,14 @@ class Battery(ABC):
         if utils.SOC_CALCULATION:
             self.callbacks_available.append("callback_soc_reset_to")
 
+        self.diagnostics: Dict[str, Union[int, float, str, None]] = {}
+        """
+        Additional read-only monitoring values, published as /Diagnostics/<key> (e.g. "Bms/Mosfet/Charge").
+        Use it only for information that has no standard Venus OS path. The keys have to exist before
+        the D-Bus service is set up (driver __init__, test_connection or get_settings), values can change later.
+        These values are informational only: they are never used to control charging or discharging.
+        """
+
         # display errors in the GUI
         # https://github.com/victronenergy/veutil/blob/master/inc/veutil/ve_regs_payload.h
         # https://github.com/victronenergy/veutil/blob/master/src/qt/bms_error.cpp
@@ -440,6 +448,14 @@ class Battery(ABC):
         self.current: float = None
         self.current_calc: float = None
         self.current_corrected: float = None
+        # Physical current as measured (BMS or external sensor, after CURRENT_CORRECTION), before the
+        # logical FET clamp in get_current(). current_calc is the value after that clamp.
+        self.current_measured: float = None
+        # True if the last get_current() call changed the measured current because a FET is reported off
+        self.current_limited_by_fet: bool = None
+        # keep the declared diagnostic keys (D-Bus paths), but forget their values
+        for key in getattr(self, "diagnostics", {}):
+            self.diagnostics[key] = None
         self.power_calc: float = None
         self.driver_start_time: int = int(time())
 
@@ -2205,14 +2221,20 @@ class Battery(ABC):
                 # use current as it is
                 current = self.current
 
+        # Keep the physical measurement before the logical clamp below, so that a current that still
+        # flows while a FET is reported off remains visible (published under /Diagnostics/Current).
+        self.current_measured = current
+
         # When a FET is off, the BMS physically blocks that direction of current flow.
         # Clamp to prevent calibration offsets from reporting non-physical current.
         # Convention: negative = discharge, positive = charge.
+        # Only a FET reported off (False) clamps; an unknown state (None) leaves the measurement unchanged.
         if current is not None:
             if self.discharge_fet is False:
                 current = max(0.0, current)
             if self.charge_fet is False:
                 current = min(0.0, current)
+        self.current_limited_by_fet = None if current is None else current != self.current_measured
 
         self.current_calc_last_time = current_time
         return current

@@ -55,6 +55,15 @@ DIAGNOSTIC_PATHS = [
     "/Diagnostics/Calculated/MaxDischargeCurrent",
     "/Info/MaxChargeCellVoltage",
 ]
+# read-only monitoring paths (measured current versus FET clamp, driver diagnostics)
+MONITORING_PATHS = [
+    "/Diagnostics/Current/Measured",
+    "/Diagnostics/Current/LimitedByMosfet",
+    "/Diagnostics/Bms/Mosfet/Discharge",
+    "/Diagnostics/Bms/Limits/ChargeHighTemperature/Trip",
+    "/Diagnostics/Bms/Temperature/Ambient",
+    "/Io/AllowToDischarge",
+]
 
 
 def run_driver(publish: bool) -> None:
@@ -94,7 +103,11 @@ def run_driver(publish: bool) -> None:
         cell.voltage = 3.30
     battery.capacity = 100
     battery.voltage = 13.2
-    battery.current = 0.0
+    # a discharge current measured while the BMS reports the discharge FET off
+    battery.current = -2.0
+    battery.charge_fet = True
+    battery.discharge_fet = False
+    battery.diagnostics.update({"Bms/Mosfet/Discharge": 0, "Bms/Limits/ChargeHighTemperature/Trip": 55.0, "Bms/Temperature/Ambient": 18.5})
     battery.soc = 80
     battery.max_battery_voltage = 14.0
     battery.min_battery_voltage = 12.0
@@ -124,7 +137,7 @@ def run_monitor() -> dict:
     DBusGMainLoop(set_as_default=True)
     from dbusmonitor import DbusMonitor
 
-    tree = {"com.victronenergy.battery": {p: {} for p in SYSTEMCALC_BATTERY_PATHS + DIAGNOSTIC_PATHS}}
+    tree = {"com.victronenergy.battery": {p: {} for p in SYSTEMCALC_BATTERY_PATHS + DIAGNOSTIC_PATHS + MONITORING_PATHS}}
     monitor = DbusMonitor(tree)
     batteries = monitor.get_service_list("com.victronenergy.battery")
     assert SERVICE in batteries, batteries
@@ -145,6 +158,8 @@ def run_monitor() -> dict:
         "legacy_network_mode": legacy_network_mode,
         "soc": monitor.get_value(SERVICE, "/Soc"),
         "voltage": monitor.get_value(SERVICE, "/Dc/0/Voltage"),
+        "dc_current": monitor.get_value(SERVICE, "/Dc/0/Current"),
+        "monitoring": {p: monitor.get_value(SERVICE, p) for p in MONITORING_PATHS},
     }
 
 

@@ -89,7 +89,8 @@ def test_dbus_replay_publish_keeps_upstream_behaviour():
     assert result["is_bms"] is True
     # DVCC off: SystemCalc's legacy path would write NetworkMode 9 (bit 3: remote BMS control)
     assert result["legacy_network_mode"] == 9
-    assert all(value is None for path, value in result["diagnostics"].items() if path.startswith("/Diagnostics"))
+    assert all(value is None for path, value in result["diagnostics"].items() if path.startswith("/Diagnostics/Calculated"))
+    _assert_monitoring(result)
 
 
 def test_dbus_replay_monitor_only_publishes_no_control_limit():
@@ -106,3 +107,17 @@ def test_dbus_replay_monitor_only_publishes_no_control_limit():
     # monitoring values are still there
     assert result["soc"] == 80
     assert result["voltage"] == 13.2
+    _assert_monitoring(result)
+
+
+def _assert_monitoring(result):
+    """The read-only monitoring paths are the same in both modes and add no charge control path."""
+    monitoring = result["monitoring"]
+    # physical measurement kept, the standard path carries the FET clamped value as before
+    assert monitoring["/Diagnostics/Current/Measured"] == -2.0
+    assert monitoring["/Diagnostics/Current/LimitedByMosfet"] == 1
+    assert result["dc_current"] == 0.0
+    assert monitoring["/Diagnostics/Bms/Mosfet/Discharge"] == 0
+    assert monitoring["/Diagnostics/Bms/Limits/ChargeHighTemperature/Trip"] == 55.0
+    assert monitoring["/Diagnostics/Bms/Temperature/Ambient"] == 18.5
+    assert monitoring["/Io/AllowToDischarge"] == 0

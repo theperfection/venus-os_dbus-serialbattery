@@ -32,7 +32,144 @@ sys.path.insert(1, os.path.join(os.path.dirname(__file__), "ext"))
 from bleak import BleakScanner  # noqa: E402
 from bleak.backends.device import BLEDevice  # noqa: E402
 from bleak.exc import BleakError  # noqa: E402
-from aiobmsble import BMSInfo, BMSSample, TempSensor  # noqa: E402
+from aiobmsble import BMSInfo, BMSLimits, BMSSample, Limit, TempSensor  # noqa: E402
+from aiobmsble.basebms import BaseBMS  # noqa: E402
+
+# --------- Read-only diagnostics (published below /Diagnostics, see Battery.diagnostics) ---------
+# MOSFET state as reported by the BMS: 1 = on, 0 = off, empty = not reported or unknown
+DIAG_CHARGE_FET = "Bms/Mosfet/Charge"
+DIAG_DISCHARGE_FET = "Bms/Mosfet/Discharge"
+# raw aiobmsble problem_code (meaning depends on the BMS family)
+DIAG_PROBLEM_CODE = "Bms/ProblemCode"
+# ambient temperature sensor (no standard Venus OS battery path), in °C
+DIAG_AMBIENT_TEMPERATURE = "Bms/Temperature/Ambient"
+# protection thresholds configured in the BMS, read once with aiobmsble limits() at startup.
+# They are BMS trip/release points, not operating limits: they are never used for charge control.
+LIMIT_DIAGNOSTIC_NAMES = {
+    Limit.CHARGE_OTP: "ChargeHighTemperature",
+    Limit.CHARGE_UTP: "ChargeLowTemperature",
+    Limit.DISCHARGE_OTP: "DischargeHighTemperature",
+    Limit.DISCHARGE_UTP: "DischargeLowTemperature",
+    Limit.MOS_OTP: "MosfetHighTemperature",
+}
+LIMIT_DIAGNOSTIC_ATTRIBUTES = {"trip": "Trip", "release": "Release"}
+# own budget for the single limits() request after startup, so it cannot fail the startup itself
+LIMITS_READ_TIMEOUT: float = 5.0
+
+# --------- Humsienk operation status (0x20 frame) ---------
+# Bit definitions documented in aiobmsble 0.33.0, docs/humsienk_bms.md ("operation_status bit definitions").
+# aiobmsble publishes them as problem_code with the switch bits 7 (charge FET), 15 (heater) and
+# 23 (discharge FET) masked out.
+HUMSIENK_PROBLEM_BITS = {
+    0: "Charge overcurrent protection",
+    1: "Charge over-temperature protection",
+    2: "Charge under-temperature protection",
+    3: "Cell overvoltage protection",
+    4: "Pack overvoltage protection",
+    5: "Analogue front end error",
+    6: "Charging stopped",
+    8: "Charge overcurrent warning",
+    9: "Charge over-temperature warning",
+    10: "Charge under-temperature warning",
+    11: "Cell overvoltage warning",
+    12: "Pack overvoltage warning",
+    13: "Voltage difference warning",
+    14: "Voltage difference too large",
+    16: "Discharge overcurrent protection",
+    17: "Discharge over-temperature protection",
+    18: "Discharge under-temperature protection",
+    19: "Cell undervoltage protection",
+    20: "Short circuit protection",
+    21: "Pack undervoltage protection",
+    22: "Discharging stopped",
+    24: "Discharge overcurrent warning",
+    25: "Discharge over-temperature warning",
+    26: "Discharge under-temperature warning",
+    27: "Cell undervoltage warning",
+    28: "Pack undervoltage warning",
+    29: "MOS over-temperature warning",
+    30: "MOS over-temperature protection",
+    31: "Pre-discharge FET on",
+}
+# serialbattery protection attribute (published on the standard /Alarms paths): bits that raise an
+# alarm (2), bits that raise a warning (1). The short circuit protection has no own Venus OS alarm and
+# is reported as a discharge overcurrent alarm (and separately in the diagnostics).
+HUMSIENK_PROTECTION_MAP = (
+    ("high_charge_current", (0,), (8,)),
+    ("high_charge_temperature", (1,), (9,)),
+    ("low_charge_temperature", (2,), (10,)),
+    ("high_cell_voltage", (3,), (11,)),
+    ("high_voltage", (4,), (12,)),
+    ("internal_failure", (5,), ()),
+    ("cell_imbalance", (14,), (13,)),
+    ("high_discharge_current", (16, 20), (24,)),
+    ("high_temperature", (17,), (25,)),
+    ("low_temperature", (18,), (26,)),
+    ("low_cell_voltage", (19,), (27,)),
+    ("low_voltage", (21,), (28,)),
+    ("high_internal_temperature", (30,), (29,)),
+)
+# documented status bits without a standard Venus OS path; their exact trigger is not documented,
+# so they are published as raw flags only
+HUMSIENK_STATUS_DIAGNOSTICS = {
+    "Bms/Status/ChargingStopped": 6,
+    "Bms/Status/DischargingStopped": 22,
+    "Bms/Status/PreDischargeMosfet": 31,
+    "Bms/Protection/ShortCircuit": 20,
+}
+DIAG_HUMSIENK_ACTIVE = "Bms/Protection/Active"
+
+
+def decode_humsienk_problem_code(code) -> tuple[dict, dict]:
+    """
+    Decode the Humsienk problem_code (operation status without the switch bits).
+
+    :param code: problem_code from aiobmsble, or None if not available
+    :return: (protection values by serialbattery attribute: 2 alarm, 1 warning, 0 ok, None unknown,
+              diagnostic values by key)
+    """
+    if code is None:
+        protection = {attribute: None for attribute, _, _ in HUMSIENK_PROTECTION_MAP}
+        diagnostics = {key: None for key in HUMSIENK_STATUS_DIAGNOSTICS}
+        diagnostics[DIAG_HUMSIENK_ACTIVE] = None
+        return protection, diagnostics
+
+    code = int(code)
+
+    def is_set(bit: int) -> bool:
+        return bool(code >> bit & 1)
+
+    protection = {}
+    for attribute, alarm_bits, warning_bits in HUMSIENK_PROTECTION_MAP:
+        protection[attribute] = 2 if any(map(is_set, alarm_bits)) else 1 if any(map(is_set, warning_bits)) else 0
+    diagnostics = {key: int(is_set(bit)) for key, bit in HUMSIENK_STATUS_DIAGNOSTICS.items()}
+    diagnostics[DIAG_HUMSIENK_ACTIVE] = ", ".join(text for bit, text in sorted(HUMSIENK_PROBLEM_BITS.items()) if is_set(bit))
+    return protection, diagnostics
+
+
+def declared_sample_keys(bms_class) -> frozenset:
+    """
+    Return the sample keys an aiobmsble BMS class declares in its _FIELDS table.
+
+    Some plugins compute values in code or use per protocol tables; for those the result is incomplete,
+    therefore the driver also remembers the keys it has seen in real samples.
+    """
+    keys = set()
+    for field in getattr(bms_class, "_FIELDS", ()) or ():
+        key = getattr(field, "key", None)
+        if isinstance(key, str):
+            keys.add(key)
+    return frozenset(keys)
+
+
+def supports_limits(bms_class) -> bool:
+    """True if the aiobmsble BMS class implements limits() (protection thresholds)."""
+    fetch = getattr(bms_class, "_fetch_limits", None)
+    return fetch is not None and fetch is not BaseBMS._fetch_limits
+
+
+def limit_diagnostic_key(limit, attribute: str) -> str:
+    return f"Bms/Limits/{LIMIT_DIAGNOSTIC_NAMES[limit]}/{LIMIT_DIAGNOSTIC_ATTRIBUTES[attribute]}"
 
 
 def aiobmsble_type_name(info: dict) -> str:
@@ -71,6 +208,25 @@ class Generic_AioBmsBle(Battery):
             self.BATTERYTYPE = "Unknown aiobmsble BMS"
 
         self.type = self.BATTERYTYPE
+        self.aiobmsble_module: str = port.lower()
+
+        # MOSFET states: a BMS family that reports a FET state, but misses it in a sample, is "unknown"
+        # (not "on"). Families that never report it keep the previous behaviour (no restriction known).
+        self._declared_sample_keys = declared_sample_keys(self.AIOBMSBLE_CLASS)
+        self._seen_sample_keys: set = set()
+        # temperature readings without a free slot, to log each new combination only once
+        self._ignored_temperatures_logged = None
+        # protection thresholds (aiobmsble limits()), read once after the startup
+        self.aiobmsble_limits: BMSLimits = {}
+
+        # read-only diagnostics, declared here so that the D-Bus paths exist from the start
+        self.diagnostics.update({DIAG_CHARGE_FET: None, DIAG_DISCHARGE_FET: None, DIAG_PROBLEM_CODE: None, DIAG_AMBIENT_TEMPERATURE: None})
+        if self.aiobmsble_module == "humsienk_bms":
+            self.diagnostics.update(decode_humsienk_problem_code(None)[1])
+        if supports_limits(self.AIOBMSBLE_CLASS):
+            for limit in LIMIT_DIAGNOSTIC_NAMES:
+                for attribute in LIMIT_DIAGNOSTIC_ATTRIBUTES:
+                    self.diagnostics[limit_diagnostic_key(limit, attribute)] = None
 
         self.aiobmsble_info: BMSInfo | None = None
         self.aiobmsble_data: BMSSample | None = None
@@ -431,6 +587,12 @@ class Generic_AioBmsBle(Battery):
             result = self._run_coro(run_async, timeout=self._startup_timeout)
             self._log_startup_phases(result, durations, time.monotonic() - started)
 
+            # read the protection thresholds once, with an own budget outside the startup timeout;
+            # a failure only leaves the threshold diagnostics empty
+            if result and supports_limits(self.AIOBMSBLE_CLASS):
+                limits = self._run_coro(self._read_limits, timeout=LIMITS_READ_TIMEOUT + 1)
+                self.aiobmsble_limits = limits if isinstance(limits, dict) else {}
+
             # get settings to check if the data is valid and the connection is working
             result = result and self.get_settings()
 
@@ -480,6 +642,97 @@ class Generic_AioBmsBle(Battery):
             logger.info(f'Battery "{self.BATTERYTYPE}" with MAC "{self.address}" startup phases: {timings}')
         self._startup_phase = None
         self._startup_phase_started = None
+
+    def _mosfet_state(self, key: str) -> tuple:
+        """
+        Return (state reported by the BMS, state used by the driver) for "chrg_mosfet" or "dischrg_mosfet".
+
+        - reported: True/False, or None if the sample does not contain the value
+        - used: the reported value; None (unknown, not "on") if this BMS family reports the value but this
+          sample does not; True only for BMS families that never report it, as before this change
+        """
+        value = self.aiobmsble_data.get(key, None) if isinstance(self.aiobmsble_data, dict) else None
+        if value is not None:
+            self._seen_sample_keys.add(key)
+            return bool(value), bool(value)
+        if key in self._declared_sample_keys or key in self._seen_sample_keys:
+            return None, None
+        return None, True
+
+    def _map_temperatures(self, temp_values) -> None:
+        """
+        Assign the aiobmsble temperature readings.
+
+        MOSFET temperature always goes to sensor slot 0, all other sensor types are assigned to the remaining
+        slots 1-4 in the order provided. The first ambient sensor is also published separately on
+        /Diagnostics/Bms/Temperature/Ambient; if it found no free slot it is not reported as ignored.
+        Readings without a slot are logged as a warning only when their combination changes.
+        """
+        other_slot = 1
+        ignored = []
+        ambient = None
+        for sensor in temp_values or []:
+            if sensor is None:
+                continue
+            sensor_type = getattr(sensor, "type", TempSensor.T.GENERIC)
+            temperature = float(sensor)
+            is_first_ambient = sensor_type == TempSensor.T.AMBIENT and ambient is None
+            if is_first_ambient:
+                ambient = round(temperature, 1)
+            if sensor_type == TempSensor.T.MOSFET:
+                self.to_temperature(0, temperature)
+            elif other_slot <= 4:
+                self.to_temperature(other_slot, temperature)
+                other_slot += 1
+            elif not is_first_ambient:
+                ignored.append(sensor_type.name)
+
+            logger.debug(f'Battery "{self.BATTERYTYPE}" with MAC "{self.address}" temperature sensor {sensor_type.name}: {temperature} °C')
+
+        self.diagnostics[DIAG_AMBIENT_TEMPERATURE] = ambient
+
+        ignored = tuple(ignored)
+        if ignored and ignored != self._ignored_temperatures_logged:
+            logger.warning(
+                f'Battery "{self.BATTERYTYPE}" with MAC "{self.address}" provided {len(ignored)} more temperature '
+                f"value(s) than the supported 4 slots; ignoring the extra reading(s) of type {', '.join(ignored)}. "
+                + "This is logged again only if it changes."
+            )
+        self._ignored_temperatures_logged = ignored
+
+    def _map_problem_code(self, problem_code) -> None:
+        """
+        Publish the raw problem code; decode it only for BMS families with documented bits (Humsienk).
+        Without a problem code the decoded protections are unknown (None), not "ok".
+        """
+        self.diagnostics[DIAG_PROBLEM_CODE] = None if problem_code is None else int(problem_code)
+        if self.aiobmsble_module != "humsienk_bms":
+            return
+        protection, diagnostics = decode_humsienk_problem_code(problem_code)
+        for attribute, value in protection.items():
+            setattr(self.protection, attribute, value)
+        self.diagnostics.update(diagnostics)
+
+    async def _read_limits(self) -> BMSLimits:
+        """Read the protection thresholds once; any failure only loses the diagnostics."""
+        if self._aiobmsble is None or not supports_limits(self.AIOBMSBLE_CLASS):
+            return {}
+        try:
+            limits = await asyncio.wait_for(self._aiobmsble.limits(), timeout=LIMITS_READ_TIMEOUT)
+        except Exception as ex:
+            logger.warning(f'Battery "{self.BATTERYTYPE}" with MAC "{self.address}": protection thresholds not available ({type(ex).__name__})')
+            return {}
+        return limits if isinstance(limits, dict) else {}
+
+    def _publish_limits(self) -> None:
+        """Copy the thermal thresholds read at startup to the diagnostics."""
+        for limit in LIMIT_DIAGNOSTIC_NAMES:
+            threshold = self.aiobmsble_limits.get(limit, None)
+            for attribute in LIMIT_DIAGNOSTIC_ATTRIBUTES:
+                key = limit_diagnostic_key(limit, attribute)
+                if key in self.diagnostics:
+                    value = getattr(threshold, attribute, None) if threshold is not None else None
+                    self.diagnostics[key] = None if value is None else round(float(value), 1)
 
     def unique_identifier(self) -> str:
         """
@@ -610,31 +863,7 @@ class Generic_AioBmsBle(Battery):
             self.soc = self.aiobmsble_data["battery_level"]
 
             # temperature sensors
-            # MOSFET temperature always goes to sensor slot 0, all other sensor
-            # types are assigned to the remaining slots 1-4 in the order provided
-            temp_values = self.aiobmsble_data.get("temp_values", [])
-            other_slot = 1
-            ignored_temps = []
-            for sensor in temp_values:
-                if sensor is None:
-                    continue
-                sensor_type = getattr(sensor, "type", TempSensor.T.GENERIC)
-                temperature = float(sensor)
-                if sensor_type == TempSensor.T.MOSFET:
-                    self.to_temperature(0, temperature)
-                elif other_slot <= 4:
-                    self.to_temperature(other_slot, temperature)
-                    other_slot += 1
-                else:
-                    ignored_temps.append(temperature)
-
-                logger.debug(f'Battery "{self.BATTERYTYPE}" with MAC "{self.address}" temperature sensor {sensor_type.name}: {temperature} °C')
-
-            if ignored_temps:
-                logger.warning(
-                    f'Battery "{self.BATTERYTYPE}" with MAC "{self.address}" provided {len(ignored_temps)} more temperature '
-                    f"value(s) than the supported 4 slots; ignoring the extra reading(s): {ignored_temps} °C"
-                )
+            self._map_temperatures(self.aiobmsble_data.get("temp_values", []))
 
             # cell voltages in volts (list of float)
             cell_voltages = self.aiobmsble_data.get("cell_voltages", [])
@@ -650,11 +879,19 @@ class Generic_AioBmsBle(Battery):
                     else:
                         self.cells[c].balance = False
 
-            # status of the battery if charging is allowed (bool)
-            self.charge_fet = self.aiobmsble_data.get("chrg_mosfet", True)
+            # status of the battery if charging is allowed (bool, None = unknown)
+            reported, self.charge_fet = self._mosfet_state("chrg_mosfet")
+            self.diagnostics[DIAG_CHARGE_FET] = None if reported is None else int(reported)
 
-            # status of the battery if discharging is allowed (bool)
-            self.discharge_fet = self.aiobmsble_data.get("dischrg_mosfet", True)
+            # status of the battery if discharging is allowed (bool, None = unknown)
+            reported, self.discharge_fet = self._mosfet_state("dischrg_mosfet")
+            self.diagnostics[DIAG_DISCHARGE_FET] = None if reported is None else int(reported)
+
+            # raw problem code and, where its bits are documented, the decoded protections
+            self._map_problem_code(self.aiobmsble_data.get("problem_code", None))
+
+            # protection thresholds read at startup (informational only)
+            self._publish_limits()
 
             # OPTIONAL values to set
 

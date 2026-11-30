@@ -41,6 +41,37 @@ CHARGE_CONTROL_LIMIT_PATHS = (
 # Where the calculated limits are published instead, if PUBLISH_CHARGE_CONTROL_LIMITS is False
 MONITOR_ONLY_LIMITS_PREFIX = "/Diagnostics/Calculated"
 
+# Read-only monitoring values without a standard Venus OS path (published for every BMS)
+CURRENT_MEASURED_PATH = "/Diagnostics/Current/Measured"
+CURRENT_LIMITED_BY_FET_PATH = "/Diagnostics/Current/LimitedByMosfet"
+# Driver specific monitoring values (Battery.diagnostics) are published below this prefix
+BATTERY_DIAGNOSTICS_PREFIX = "/Diagnostics"
+
+
+def battery_diagnostic_path(key: str) -> str:
+    """
+    Return the D-Bus path of a driver specific diagnostic value (Battery.diagnostics).
+
+    The key is relative to /Diagnostics. Keys that would leave /Diagnostics, collide with the
+    monitor-only limits or with the generic current diagnostics are rejected, so a driver can never
+    publish a charge control path through this mechanism.
+
+    :param key: Relative key, e.g. "Bms/Mosfet/Charge"
+    :return: Path, e.g. "/Diagnostics/Bms/Mosfet/Charge"
+    :raises ValueError: if the key is not allowed
+    """
+    if not isinstance(key, str) or key == "" or key.startswith("/") or key.endswith("/") or "//" in key:
+        raise ValueError(f"Invalid diagnostic key {key!r}")
+    path = BATTERY_DIAGNOSTICS_PREFIX + "/" + key
+    reserved = (MONITOR_ONLY_LIMITS_PREFIX + "/", "/Diagnostics/Current/")
+    if any(path.startswith(prefix) for prefix in reserved) or ".." in key.split("/"):
+        raise ValueError(f"Reserved diagnostic key {key!r}")
+    return path
+
+
+def _bool_to_int(value):
+    return None if value is None else int(bool(value))
+
 
 def charge_control_limit_path(path: str, publish: bool = None) -> str:
     """
@@ -951,6 +982,25 @@ class DbusHelper:
                     onchangecallback=self.callback_soc_reset_to_apply,
                 )
 
+        # read-only monitoring values (informational, never used to control charging or discharging)
+        self._dbusservice.add_path(
+            CURRENT_MEASURED_PATH,
+            None,
+            writeable=False,
+            gettextcallback=lambda p, v: "{:0.2f}A".format(v),
+        )
+        self._dbusservice.add_path(CURRENT_LIMITED_BY_FET_PATH, None, writeable=False)
+        # driver diagnostics: only the keys declared now get a D-Bus path
+        self._battery_diagnostic_paths = {}
+        for key, value in self.battery.diagnostics.items():
+            try:
+                path = battery_diagnostic_path(key)
+            except ValueError as e:
+                logger.error(f"Diagnostic value not published: {e}")
+                continue
+            self._dbusservice.add_path(path, value, writeable=False)
+            self._battery_diagnostic_paths[key] = path
+
         self._dbusservice.add_path("/JsonData", None, writeable=False)
 
         # register VeDbusService after all paths where added
@@ -1338,6 +1388,11 @@ class DbusHelper:
         self._dbusservice["/Alarms/HighInternalTemperature"] = self.battery.protection.high_internal_temperature
         self._dbusservice["/Alarms/FuseBlown"] = self.battery.protection.fuse_blown
 
+        # read-only monitoring values
+        self._dbusservice[CURRENT_MEASURED_PATH] = round(self.battery.current_measured, 2) if self.battery.current_measured is not None else None
+        self._dbusservice[CURRENT_LIMITED_BY_FET_PATH] = _bool_to_int(self.battery.current_limited_by_fet)
+        self.publish_battery_diagnostics()
+
         # cell voltages
         if utils.BATTERY_CELL_DATA_FORMAT > 0:
             try:
@@ -1705,6 +1760,14 @@ class DbusHelper:
                 self.merge_dicts(dict1[key], dict2[key])
             else:
                 dict1[key] = dict2[key]
+
+    def publish_battery_diagnostics(self) -> None:
+        """
+        Publish the driver specific diagnostic values (Battery.diagnostics) declared at setup.
+        """
+        # keys added after setup_vedbus() have no D-Bus path and are skipped
+        for key, path in getattr(self, "_battery_diagnostic_paths", {}).items():
+            self._dbusservice[path] = self.battery.diagnostics.get(key, None)
 
     def callback_custom_name(self, path, value) -> str:
         """
