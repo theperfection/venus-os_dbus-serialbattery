@@ -11,17 +11,14 @@ from bleak.backends.characteristic import BleakGATTCharacteristic
 from bleak.backends.device import BLEDevice
 from bleak.uuids import normalize_uuid_str
 
-from aiobmsble import BMSDp, BMSInfo, BMSSample, MatcherPattern
+from aiobmsble import BMSConfig, BMSDp, BMSInfo, BMSSample, MatcherPattern
 from aiobmsble.basebms import BaseBMS, crc_sum
 
 
 class BMS(BaseBMS):
     """Redodo BMS implementation."""
 
-    INFO: BMSInfo = {
-        "default_manufacturer": "Redodo",
-        "default_model": "Bluetooth battery",
-    }
+    INFO: BMSInfo = {"manufacturer": "Redodo", "model": "Bluetooth battery"}
     _HEAD_LEN: Final[int] = 3
     _MAX_CELLS: Final[int] = 16
     _MAX_TEMP: Final[int] = 5
@@ -41,12 +38,11 @@ class BMS(BaseBMS):
     def __init__(
         self,
         ble_device: BLEDevice,
-        keep_alive: bool = True,
-        secret: str = "",
+        config: BMSConfig | None = None,
         logger_name: str = "",
     ) -> None:
         """Initialize private BMS members."""
-        super().__init__(ble_device, keep_alive, secret, logger_name)
+        super().__init__(ble_device, config, logger_name)
         self._temp_sensors: int = 1  # default to 1 temp sensor
         self._msg: bytes = b""
 
@@ -69,6 +65,8 @@ class BMS(BaseBMS):
                 "R-24*",
                 "RO-12*",
                 "RO-24*",
+                "T-12*",  # ECO-WORTHY
+                "T-24*",  # ECO-WORTHY
                 "L-12*",  # vv *** LiTime *** vv
                 "L-24*",
                 "L-51*",
@@ -133,13 +131,13 @@ class BMS(BaseBMS):
         result["temp_values"] = BMS._temp_values(
             self._msg, values=BMS._MAX_TEMP, start=52, byteorder="little"
         )
-        # Determine number of temp sensors by checking if value is persistently 0
+        # Increase the sensor count when higher-index sensors report nonzero values
         with contextlib.suppress(StopIteration):
             self._temp_sensors = max(
                 self._temp_sensors,
                 next(
                     i
-                    for i in range(BMS._MAX_TEMP, 1, -1)
+                    for i in range(min(BMS._MAX_TEMP, len(result["temp_values"])), 1, -1)
                     if result["temp_values"][i - 1] != 0.0
                 ),
             )

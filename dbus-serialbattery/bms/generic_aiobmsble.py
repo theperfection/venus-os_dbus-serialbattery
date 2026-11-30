@@ -29,6 +29,19 @@ from bleak.exc import BleakError  # noqa: E402
 from aiobmsble import BMSInfo, BMSSample, TempSensor  # noqa: E402
 
 
+def aiobmsble_type_name(info: dict) -> str:
+    """
+    Return "<manufacturer> <model>" from the static INFO of an aiobmsble BMS class.
+
+    aiobmsble 0.30.0 renamed the static INFO keys from "default_manufacturer" and
+    "default_model" to "manufacturer" and "model" (https://github.com/patman15/aiobmsble/pull/289).
+    Accept both, so the driver keeps working with either generation of the library.
+    """
+    manufacturer = info.get("manufacturer", info.get("default_manufacturer", "Unknown"))
+    model = info.get("model", info.get("default_model", "BMS"))
+    return f"{manufacturer} {model}"
+
+
 class Generic_AioBmsBle(Battery):
     def __init__(self, port, baud, address):
         super(Generic_AioBmsBle, self).__init__(port, baud, address)
@@ -45,7 +58,7 @@ class Generic_AioBmsBle(Battery):
             bms_module = importlib.import_module(module_name)
             BMS = getattr(bms_module, "BMS")
             self.AIOBMSBLE_CLASS = BMS
-            self.BATTERYTYPE = f"{BMS.INFO['default_manufacturer']} {BMS.INFO['default_model']}"
+            self.BATTERYTYPE = aiobmsble_type_name(BMS.INFO)
         except (ModuleNotFoundError, AttributeError) as e:
             logger.error(f"Could not import BMS class for module '{module_name}': {e}")
             self.AIOBMSBLE_CLASS = None

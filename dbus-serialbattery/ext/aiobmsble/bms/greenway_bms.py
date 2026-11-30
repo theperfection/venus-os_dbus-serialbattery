@@ -12,7 +12,7 @@ from bleak.backends.characteristic import BleakGATTCharacteristic
 from bleak.backends.device import BLEDevice
 from bleak.uuids import normalize_uuid_str
 
-from aiobmsble import BMSDp, BMSInfo, BMSSample, MatcherPattern
+from aiobmsble import BMSConfig, BMSDp, BMSInfo, BMSSample, MatcherPattern
 from aiobmsble.basebms import BaseBMS, b2str, crc_sum
 
 
@@ -44,10 +44,7 @@ class MsgT(IntEnum):
 class BMS(BaseBMS):
     """Greenway BMS implementation."""
 
-    INFO: BMSInfo = {
-        "default_manufacturer": "Greenway",
-        "default_model": "BMS",
-    }
+    INFO: BMSInfo = {"manufacturer": "Greenway", "model": "BMS"}
     _HEAD_CMD: Final[bytes] = b"\x46\x16\x01"
     _HEAD_RSP: Final[bytes] = b"\x47\x16\x01"
     _LEN_POS: Final[int] = 4
@@ -66,19 +63,17 @@ class BMS(BaseBMS):
         (MsgT.VERSION, MsgT.MANUF, MsgT.CELL_TYPE, MsgT.SERIAL)
     )
     _MSG_SET: Final[frozenset[int]] = frozenset(
-        [field.idx for field in _FIELDS]
-        + [MsgT.TEMP, MsgT.CELL_VOLTAGES1, MsgT.CELL_VOLTAGES2]
+        [field.idx for field in _FIELDS] + [MsgT.TEMP, MsgT.CELL_VOLTAGES1, MsgT.CELL_VOLTAGES2]
     )
 
     def __init__(
         self,
         ble_device: BLEDevice,
-        keep_alive: bool = True,
-        secret: str = "",
+        config: BMSConfig | None = None,
         logger_name: str = "",
     ) -> None:
         """Initialize private BMS members."""
-        super().__init__(ble_device, keep_alive, secret, logger_name)
+        super().__init__(ble_device, config, logger_name)
         self._msg: dict[int, bytes] = {}
         self._exp_reply: int = 0
 
@@ -116,6 +111,8 @@ class BMS(BaseBMS):
             await self._await_msg(BMS._cmd(addr))
 
         ver: bytes = self._msg[MsgT.VERSION][BMS._LEN_POS + 1 : -1]
+        if len(ver) < 4:
+            raise ValueError("BMS data incomplete.")
         return BMSInfo(
             manufacturer=b2str(self._msg[MsgT.MANUF][BMS._LEN_POS + 1 : -1]),
             model=b2str(self._msg[MsgT.BMS_TYPE][BMS._LEN_POS + 1 : -1]),
@@ -125,9 +122,7 @@ class BMS(BaseBMS):
             sw_version=f"{ver[1]}.{ver[0]}",
         )
 
-    def _notification_handler(
-        self, _sender: BleakGATTCharacteristic, data: bytearray
-    ) -> None:
+    def _notification_handler(self, _sender: BleakGATTCharacteristic, data: bytearray) -> None:
         """Handle the RX characteristics notify event (new data arrives)."""
         self._log.debug("RX BLE data: %s", data)
 
@@ -155,9 +150,7 @@ class BMS(BaseBMS):
             )
             return
 
-        if not self._check_integrity(
-            self._frame, crc_sum, slice(None, -1), slice(-1, None)
-        ):
+        if not self._check_integrity(self._frame, crc_sum, slice(None, -1), slice(-1, None)):
             return
 
         self._msg[self._frame[3]] = bytes(self._frame)

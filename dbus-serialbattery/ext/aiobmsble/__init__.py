@@ -13,7 +13,7 @@ License: Apache-2.0, http://www.apache.org/licenses/
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
-from enum import IntEnum, auto, unique
+from enum import IntEnum, StrEnum, auto, unique
 from importlib.metadata import PackageNotFoundError, version
 from typing import Any, Literal, NamedTuple, Self, TypedDict
 
@@ -21,43 +21,41 @@ __version__: str = "0.0.0.dev0"
 with suppress(PackageNotFoundError):
     __version__ = version("aiobmsble")
 
-type BMSValue = Literal[
-    "battery_charging",
-    "battery_mode",
-    "battery_level",
+type CommonValue = Literal[
     "battery_health",
+    "battery_level",
+    "cell_count",
+    "cell_voltages",
     "current",
-    "power",
-    "temperature",
-    "voltage",
-    "cycles",
     "cycle_capacity",
     "cycle_charge",
-    "total_charge",
+    "cycles",
     "delta_voltage",
+    "design_capacity",
+    "temp_sensors",
+    "temp_values",
+    "voltage",
+]
+
+type BMSValue = CommonValue | Literal[
+    "battery_charging",
+    "battery_mode",
+    "power",
+    "temperature",
+    "total_charge",
     "problem",
     "runtime",
     "balancer",
     "balance_current",
-    "cell_count",
-    "cell_voltages",
-    "design_capacity",
+    "heater_current",
     "pack_count",
-    "temp_sensors",
-    "temp_values",
     "problem_code",
     "chrg_mosfet",
     "dischrg_mosfet",
     "heater",
 ]
 
-type BMSpackvalue = Literal[
-    "pack_voltages",
-    "pack_currents",
-    "pack_battery_levels",
-    "pack_battery_health",
-    "pack_cycles",
-]
+type BMSpackvalue = CommonValue
 
 
 class BMSMode(IntEnum):
@@ -91,7 +89,7 @@ class TempSensor:
     type: T = T.GENERIC
 
     def __eq__(self: Self, other: object) -> bool:
-        """Compare against other TempSensor including type or int | float."""
+        """Compare against other TempSensor including type or int, float."""
 
         if isinstance(other, TempSensor):
             return (self.type, self.value) == (other.type, other.value)
@@ -112,34 +110,47 @@ class TempSensor:
         return f"{self.__class__.__name__}({self.value!r}, {self.type!r})"
 
 
-class BMSSample(TypedDict, total=False):
+class BatterySample(TypedDict, total=False):
+    """Common fields for battery samples."""
+
+    battery_level: float | int  # [%]
+    battery_health: float | int  # [%]
+    cell_count: int  # [#]
+    cell_voltages: list[float]  # [V]
+    current: float  # [A]
+    cycles: int  # [#]
+    cycle_charge: int | float  # [Ah]
+    cycle_capacity: int | float  # [Wh]
+    delta_voltage: float  # [V]
+    design_capacity: int  # [Ah]
+    temp_sensors: int  # [#]
+    temp_values: list[TempSensor]  # [°C]
+    voltage: float  # [V]
+
+
+class PackSample(BatterySample, total=False):
+    """Dictionary representing a sample of a battery sub-system."""
+
+    # check pace_bms.py before adding items
+
+
+class BMSSample(BatterySample, total=False):
     """Dictionary representing a sample of battery management system (BMS) data."""
 
+    # BMS-specific fields
     battery_charging: bool  # True: battery charging
     battery_mode: BMSMode  # BMS charging mode
-    battery_level: int | float  # [%] SoC
-    battery_health: int | float  # [%] SoH
-    current: float  # [A] (positive: charging)
     power: float  # [W] (positive: charging)
     temperature: int | float  # [°C]
-    voltage: float  # [V]
-    cycle_capacity: int | float  # [Wh]
-    cycles: int  # [#]
-    delta_voltage: float  # [V]
     problem: bool  # True: problem detected
     runtime: int  # [s]
 
     # detailed information
     balancer: bool | int  # False: off, True: active or bit mask, 1: enabled/active
     balance_current: float  # [A]
-    cell_count: int  # [#] of parallel cells, i.e. per pack
-    cell_voltages: list[float]  # [V]
-    cycle_charge: int | float  # [Ah]
+    heater_current: float  # [A]
     total_charge: int  # [Ah], overall discharged
-    design_capacity: int  # [Ah]
     pack_count: int  # [#]
-    temp_sensors: int  # [#]
-    temp_values: list[TempSensor]  # [°C]
     problem_code: int  # BMS specific code, 0 no problem, max. 64 bit
 
     # BMS switches
@@ -148,17 +159,13 @@ class BMSSample(TypedDict, total=False):
     heater: bool  # True: enabled/heating
 
     # battery pack data
-    pack_voltages: list[float]  # [V]
-    pack_currents: list[float]  # [A]
-    pack_battery_levels: list[int | float]  # [%]
-    pack_battery_health: list[int | float]  # [%]
-    pack_cycles: list[int]  # [#]
+    packs: list[PackSample]  # data from battery sub-systems
 
 
 class BMSDp(NamedTuple):
-    """Representation of one BMS data point."""
+    """Representation of main BMS data point."""
 
-    key: BMSValue  # the key of the value to be parsed
+    key: BMSValue
     pos: int  # position within the message
     size: int  # size in bytes
     signed: bool  # signed value
@@ -166,12 +173,28 @@ class BMSDp(NamedTuple):
     idx: int = -1  # array index containing the message to be parsed
 
 
+class BMSPDp(NamedTuple):
+    """Representation of pack data point."""
+
+    key: BMSpackvalue
+    pos: int  # position within the message
+    size: int  # size in bytes
+    signed: bool  # signed value
+    fct: Callable[[int], Any] = lambda x: x  # conversion function (default do nothing)
+    idx: int = -1  # array index containing the message to be parsed
+
+
+@dataclass(slots=True, frozen=True)
+class BMSConfig:
+    """Configuration for the BMS (connection)."""
+
+    keep_alive: bool = True  # keep connection after querying (enhances stability)
+    secret: str = ""  # application level secret for authentication
+
+
 class BMSInfo(TypedDict, total=False):
     """Human readable information about the BMS device."""
 
-    default_manufacturer: str
-    default_model: str
-    default_name: str
     fw_version: str
     manufacturer: str
     model: str
@@ -180,6 +203,61 @@ class BMSInfo(TypedDict, total=False):
     serial_number: str
     sw_version: str
     hw_version: str
+
+
+@unique
+class Limit(StrEnum):
+    """Protection functions a BMS may implement (value = stable key)."""
+
+    # cell voltage
+    CELL_OVP = auto()
+    CELL_UVP = auto()
+    # pack voltage
+    PACK_OVP = auto()
+    PACK_UVP = auto()
+    # current
+    CHARGE_OCP = auto()
+    DISCHARGE_OCP = auto()
+    # temperature
+    CHARGE_OTP = auto()
+    CHARGE_UTP = auto()
+    DISCHARGE_OTP = auto()
+    DISCHARGE_UTP = auto()
+    MOS_OTP = auto()
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Threshold:
+    """A single protection threshold as configured in the BMS.
+
+    Trip/release points at which the BMS activates/releases a protection.
+    They are not the operating envelope of the battery and must not be used as
+    charger/inverter set points.
+    """
+
+    trip: float  # trip point [V, A, °C]
+    release: float | None = None  # recovery point, if reported
+    delay: float | None = None  # [s] trip delay, if reported
+
+
+type BMSLimits = dict[Limit, Threshold]
+"""Thresholds configured in the BMS."""
+
+type ThresholdAttr = Literal["trip", "release", "delay"]
+
+
+@dataclass(frozen=True, slots=True)
+class LimitDp:
+    """Location and conversion of one threshold value in a raw frame."""
+
+    prot: Limit
+    attr: ThresholdAttr
+    pos: int  # byte offset in frame
+    size: int = 2  # size in bytes
+    scale: float = 1.0  # value = raw * scale - offset
+    offset: float = 0.0
+    signed: bool = False
+    invalid: int | None = None  # sentinel raw value meaning "disabled"
 
 
 class MatcherPattern(TypedDict, total=False):
