@@ -223,10 +223,11 @@ class Generic_AioBmsBle(Battery):
         self.diagnostics.update({DIAG_CHARGE_FET: None, DIAG_DISCHARGE_FET: None, DIAG_PROBLEM_CODE: None, DIAG_AMBIENT_TEMPERATURE: None})
         if self.aiobmsble_module == "humsienk_bms":
             self.diagnostics.update(decode_humsienk_problem_code(None)[1])
+        # the thresholds are programmed in the BMS: a communication loss does not invalidate them
         if supports_limits(self.AIOBMSBLE_CLASS):
             for limit in LIMIT_DIAGNOSTIC_NAMES:
                 for attribute in LIMIT_DIAGNOSTIC_ATTRIBUTES:
-                    self.diagnostics[limit_diagnostic_key(limit, attribute)] = None
+                    self.diagnostics_static[limit_diagnostic_key(limit, attribute)] = None
 
         self.aiobmsble_info: BMSInfo | None = None
         self.aiobmsble_data: BMSSample | None = None
@@ -592,6 +593,7 @@ class Generic_AioBmsBle(Battery):
             if result and supports_limits(self.AIOBMSBLE_CLASS):
                 limits = self._run_coro(self._read_limits, timeout=LIMITS_READ_TIMEOUT + 1)
                 self.aiobmsble_limits = limits if isinstance(limits, dict) else {}
+                self._publish_limits()
 
             # get settings to check if the data is valid and the connection is working
             result = result and self.get_settings()
@@ -725,14 +727,25 @@ class Generic_AioBmsBle(Battery):
         return limits if isinstance(limits, dict) else {}
 
     def _publish_limits(self) -> None:
-        """Copy the thermal thresholds read at startup to the diagnostics."""
+        """Copy the thermal thresholds read at startup to the static diagnostics."""
         for limit in LIMIT_DIAGNOSTIC_NAMES:
             threshold = self.aiobmsble_limits.get(limit, None)
             for attribute in LIMIT_DIAGNOSTIC_ATTRIBUTES:
                 key = limit_diagnostic_key(limit, attribute)
-                if key in self.diagnostics:
+                if key in self.diagnostics_static:
                     value = getattr(threshold, attribute, None) if threshold is not None else None
-                    self.diagnostics[key] = None if value is None else round(float(value), 1)
+                    self.diagnostics_static[key] = None if value is None else round(float(value), 1)
+
+    def init_values(self) -> None:
+        """
+        Communication loss: besides the values reset by Battery.init_values() (including the live
+        diagnostics), the protections decoded from the last sample are unknown now, not still active
+        or ok. The static protection thresholds stay published.
+        """
+        super().init_values()
+        if getattr(self, "aiobmsble_module", None) == "humsienk_bms":
+            for attribute, _, _ in HUMSIENK_PROTECTION_MAP:
+                setattr(self.protection, attribute, None)
 
     def unique_identifier(self) -> str:
         """
@@ -889,9 +902,6 @@ class Generic_AioBmsBle(Battery):
 
             # raw problem code and, where its bits are documented, the decoded protections
             self._map_problem_code(self.aiobmsble_data.get("problem_code", None))
-
-            # protection thresholds read at startup (informational only)
-            self._publish_limits()
 
             # OPTIONAL values to set
 

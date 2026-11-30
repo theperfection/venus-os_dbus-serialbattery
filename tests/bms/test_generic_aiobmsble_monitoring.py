@@ -198,8 +198,7 @@ def test_humsienk_fet_off_is_reported_off():
 @needs_ble_stack
 def test_humsienk_truncated_status_frame_is_unknown_not_on():
     # a valid but short 0x20 frame: aiobmsble skips the FET and problem fields that lie beyond the frame.
-    # Note: with 3-6 data bytes aiobmsble 0.33.0 decodes these fields from the checksum bytes instead;
-    # that is a limitation of the library, not of this driver.
+    # (test_aiobmsble_humsienk_short_frames.py covers every other short length)
     sample = _humsienk_sample(_status(0, payload_len=2))
     assert "chrg_mosfet" not in sample and "dischrg_mosfet" not in sample and "problem_code" not in sample
 
@@ -241,28 +240,91 @@ def test_humsienk_limits_are_decoded_from_0x58():
 
     battery = _make_battery(HUMSIENK)
     battery.aiobmsble_limits = limits
-    _refresh(battery, _humsienk_sample(_status(0)))
-    assert battery.diagnostics["Bms/Limits/ChargeHighTemperature/Trip"] == 55.0
-    assert battery.diagnostics["Bms/Limits/ChargeHighTemperature/Release"] == 50.0
-    assert battery.diagnostics["Bms/Limits/ChargeLowTemperature/Trip"] == 0.0
-    assert battery.diagnostics["Bms/Limits/ChargeLowTemperature/Release"] == 5.0
-    assert battery.diagnostics["Bms/Limits/DischargeHighTemperature/Trip"] == 60.0
-    assert battery.diagnostics["Bms/Limits/DischargeHighTemperature/Release"] == 55.0
-    assert battery.diagnostics["Bms/Limits/DischargeLowTemperature/Trip"] == -20.0
-    assert battery.diagnostics["Bms/Limits/DischargeLowTemperature/Release"] == -15.0
+    battery._publish_limits()
+    static = battery.diagnostics_static
+    assert static["Bms/Limits/ChargeHighTemperature/Trip"] == 55.0
+    assert static["Bms/Limits/ChargeHighTemperature/Release"] == 50.0
+    assert static["Bms/Limits/ChargeLowTemperature/Trip"] == 0.0
+    assert static["Bms/Limits/ChargeLowTemperature/Release"] == 5.0
+    assert static["Bms/Limits/DischargeHighTemperature/Trip"] == 60.0
+    assert static["Bms/Limits/DischargeHighTemperature/Release"] == 55.0
+    assert static["Bms/Limits/DischargeLowTemperature/Trip"] == -20.0
+    assert static["Bms/Limits/DischargeLowTemperature/Release"] == -15.0
     # not reported by Humsienk 0x58
-    assert battery.diagnostics["Bms/Limits/MosfetHighTemperature/Trip"] is None
+    assert static["Bms/Limits/MosfetHighTemperature/Trip"] is None
+    # thresholds are static, never live diagnostics
+    assert not any(key.startswith("Bms/Limits/") for key in battery.diagnostics)
 
 
 @needs_ble_stack
-def test_limits_survive_a_value_reset():
+def test_startup_reads_limits_once_into_static_diagnostics():
+    battery = _make_battery(HUMSIENK)
+    battery.aiobmsble_data = _humsienk_sample(_status(0))
+    limits = {Limit.CHARGE_OTP: Threshold(trip=55.0, release=50.0)}
+    calls = []
+
+    def fake_run_coro(coro, timeout=None):
+        calls.append(coro)
+        return limits if coro == battery._read_limits else True
+
+    battery._run_coro = fake_run_coro
+    assert battery.test_connection()
+    assert sum(1 for coro in calls if coro == battery._read_limits) == 1
+    assert battery.diagnostics_static["Bms/Limits/ChargeHighTemperature/Trip"] == 55.0
+
+    # later polls do not request the thresholds again
+    calls.clear()
+    assert battery.refresh_data()
+    assert not any(coro == battery._read_limits for coro in calls)
+
+
+# --------- communication loss: live telemetry invalidated, static thresholds kept ---------
+
+
+@needs_ble_stack
+def test_communication_loss_invalidates_live_diagnostics_but_keeps_thresholds():
     battery = _make_battery(HUMSIENK)
     battery.aiobmsble_limits = {Limit.CHARGE_OTP: Threshold(trip=55.0, release=50.0)}
-    _refresh(battery, _humsienk_sample(_status(0)))
-    battery.init_values()  # communication loss
-    assert battery.diagnostics["Bms/Limits/ChargeHighTemperature/Trip"] is None
-    _refresh(battery, _humsienk_sample(_status(0)))
-    assert battery.diagnostics["Bms/Limits/ChargeHighTemperature/Trip"] == 55.0
+    battery._publish_limits()
+    status = (1 << DISCHARGE_FET_BIT) | (1 << 1) | (1 << 29) | (1 << 22)
+    _refresh(battery, _humsienk_sample(_status(status)))
+    battery.get_current()
+    assert battery.protection.high_charge_temperature == 2
+    assert battery.diagnostics[gab.DIAG_CHARGE_FET] == 0
+    assert battery.current_measured is not None
+
+    battery.init_values()  # what DbusHelper does when the battery does not respond any more
+
+    # live telemetry: unknown
+    assert all(value is None for value in battery.diagnostics.values())
+    assert battery.current_measured is None and battery.current_limited_by_fet is None
+    for attribute, _, _ in gab.HUMSIENK_PROTECTION_MAP:
+        assert getattr(battery.protection, attribute) is None, attribute
+    # static thresholds programmed in the BMS: still published
+    assert battery.diagnostics_static["Bms/Limits/ChargeHighTemperature/Trip"] == 55.0
+    assert battery.diagnostics_static["Bms/Limits/ChargeHighTemperature/Release"] == 50.0
+
+    # recovery: the next sample restores the live values
+    _refresh(battery, _humsienk_sample(_status(status)))
+    assert battery.protection.high_charge_temperature == 2
+    assert battery.diagnostics[gab.DIAG_CHARGE_FET] == 0
+    assert battery.diagnostics_static["Bms/Limits/ChargeHighTemperature/Trip"] == 55.0
+
+
+@needs_ble_stack
+def test_stale_cache_reports_a_failed_poll():
+    battery = _refresh(_make_battery(HUMSIENK), _humsienk_sample(_status(1 << 1)))
+    battery._run_coro = lambda *args, **kwargs: False  # the BMS does not answer
+    battery._last_successful_update -= battery._max_data_age + 1
+    assert battery.refresh_data() is False
+
+
+@needs_ble_stack
+def test_communication_loss_leaves_alarms_of_other_families_alone():
+    battery = _refresh(_make_battery("ogt_bms"), _minimal_sample())
+    battery.protection.high_charge_temperature = 1  # set by some other logic
+    battery.init_values()
+    assert battery.protection.high_charge_temperature == 1
 
 
 @needs_ble_stack
@@ -330,10 +392,11 @@ def test_family_reporting_fets_in_code_becomes_unknown_after_it_was_seen():
 @pytest.mark.parametrize("module_name", ALL_BMS_MODULES)
 def test_every_family_refreshes_with_valid_diagnostics(module_name):
     battery = _make_battery(module_name)
-    for key in battery.diagnostics:
+    for key in list(battery.diagnostics) + list(battery.diagnostics_static):
         assert battery_diagnostic_path(key).startswith(BATTERY_DIAGNOSTICS_PREFIX + "/Bms/")
+    assert not set(battery.diagnostics) & set(battery.diagnostics_static)
     assert ("Bms/Protection/Active" in battery.diagnostics) == (module_name == HUMSIENK)
-    has_limit_keys = "Bms/Limits/ChargeHighTemperature/Trip" in battery.diagnostics
+    has_limit_keys = "Bms/Limits/ChargeHighTemperature/Trip" in battery.diagnostics_static
     assert has_limit_keys == gab.supports_limits(battery.AIOBMSBLE_CLASS)
 
     _refresh(battery, _minimal_sample(problem_code=0))

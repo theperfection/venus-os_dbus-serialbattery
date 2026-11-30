@@ -990,16 +990,20 @@ class DbusHelper:
             gettextcallback=lambda p, v: "{:0.2f}A".format(v),
         )
         self._dbusservice.add_path(CURRENT_LIMITED_BY_FET_PATH, None, writeable=False)
-        # driver diagnostics: only the keys declared now get a D-Bus path
-        self._battery_diagnostic_paths = {}
-        for key, value in self.battery.diagnostics.items():
-            try:
-                path = battery_diagnostic_path(key)
-            except ValueError as e:
-                logger.error(f"Diagnostic value not published: {e}")
-                continue
-            self._dbusservice.add_path(path, value, writeable=False)
-            self._battery_diagnostic_paths[key] = path
+        # driver diagnostics (live and static): only the keys declared now get a D-Bus path
+        self._battery_diagnostic_paths = []
+        for values in (self.battery.diagnostics, self.battery.diagnostics_static):
+            for key, value in values.items():
+                try:
+                    path = battery_diagnostic_path(key)
+                except ValueError as e:
+                    logger.error(f"Diagnostic value not published: {e}")
+                    continue
+                if any(path == known for _, _, known in self._battery_diagnostic_paths):
+                    logger.error(f"Diagnostic value not published: duplicate key {key!r}")
+                    continue
+                self._dbusservice.add_path(path, value, writeable=False)
+                self._battery_diagnostic_paths.append((values, key, path))
 
         self._dbusservice.add_path("/JsonData", None, writeable=False)
 
@@ -1766,8 +1770,8 @@ class DbusHelper:
         Publish the driver specific diagnostic values (Battery.diagnostics) declared at setup.
         """
         # keys added after setup_vedbus() have no D-Bus path and are skipped
-        for key, path in getattr(self, "_battery_diagnostic_paths", {}).items():
-            self._dbusservice[path] = self.battery.diagnostics.get(key, None)
+        for values, key, path in getattr(self, "_battery_diagnostic_paths", []):
+            self._dbusservice[path] = values.get(key, None)
 
     def callback_custom_name(self, path, value) -> str:
         """

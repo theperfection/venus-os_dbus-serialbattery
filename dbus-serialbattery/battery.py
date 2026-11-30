@@ -401,9 +401,16 @@ class Battery(ABC):
         self.diagnostics: Dict[str, Union[int, float, str, None]] = {}
         """
         Additional read-only monitoring values, published as /Diagnostics/<key> (e.g. "Bms/Mosfet/Charge").
-        Use it only for information that has no standard Venus OS path. The keys have to exist before
+        Use it only for live telemetry that has no standard Venus OS path. The keys have to exist before
         the D-Bus service is set up (driver __init__, test_connection or get_settings), values can change later.
+        On a communication loss init_values() sets every value to None (unknown).
         These values are informational only: they are never used to control charging or discharging.
+        """
+
+        self.diagnostics_static: Dict[str, Union[int, float, str, None]] = {}
+        """
+        Like diagnostics, but for static information programmed in the BMS (e.g. protection thresholds).
+        A communication loss does not invalidate it. The keys must not overlap with diagnostics.
         """
 
         # display errors in the GUI
