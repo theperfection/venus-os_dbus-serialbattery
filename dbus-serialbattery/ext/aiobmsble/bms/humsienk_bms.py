@@ -35,6 +35,7 @@ class BMS(BaseBMS):
     INFO: BMSInfo = {"manufacturer": "Humsienk", "model": "BMC"}
     _HEAD: Final[bytes] = b"\xaa"  # beginning of frame
     _MIN_LEN: Final[int] = 5  # minimal frame len
+    _CRC_LEN: Final[int] = 2  # trailing 16 bit checksum
     _ALARM_MASK: Final[int] = (
         0xFF7F7F7F  # bits 7, 15, 23 are chrg FET, heater, dischrg FET
     )
@@ -183,14 +184,21 @@ class BMS(BaseBMS):
         for cmd in BMS._CMDS:
             await self._await_msg(BMS._cmd(cmd))
 
+        # Decode from the frames without the trailing 16 bit checksum. The field positions are
+        # frame offsets, so a frame shorter than documented would otherwise let a field that is
+        # not present read the checksum bytes as data (e.g. the MOSFET flags of a short 0x20
+        # frame). Without the checksum the bounds checks of the decoders skip such fields.
+        frames: Final[dict[int, bytes]] = {
+            cmd: frame[: -BMS._CRC_LEN] for cmd, frame in self._msg.items()
+        }
         result: BMSSample = BMS._decode_data(
-            BMS._FIELDS, data=self._msg, byteorder="little"
+            BMS._FIELDS, data=frames, byteorder="little"
         )
         result["cell_voltages"] = BMS._cell_voltages(
-            self._msg[0x22], cells=24, start=3, byteorder="little"
+            frames[0x22], cells=24, start=3, byteorder="little"
         )
         result["temp_values"] = BMS._temp_values(
-            self._msg[0x21],
+            frames[0x21],
             values=6,
             start=23,
             size=1,
@@ -200,7 +208,7 @@ class BMS(BaseBMS):
         )
 
         # Add problem for cell disconnect bitmap
-        if any(self._msg[0x20][14:17]):
+        if any(frames[0x20][14:17]):
             result["problem"] = True
 
         return result
