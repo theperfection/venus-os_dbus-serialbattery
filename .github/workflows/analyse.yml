@@ -1,24 +1,32 @@
-name: "CodeQL, black, flake8 checks, and tests"
+name: "black, flake8 checks, and tests"
+
+# CodeQL code scanning runs through the repository's CodeQL default setup,
+# so it is not duplicated here.
 
 on:
   push:
     # Run on all branches
     branches:
       - '**'
-    # Run on any file change
+    # Run on Python changes and on changes to the workflows themselves
     paths:
       - '**/*.py'
+      - '.github/workflows/**'
   pull_request:
     # Run on all branches
     branches:
       - '**'
-    # Run on any file change
+    # Run on Python changes and on changes to the workflows themselves
     paths:
       - '**/*.py'
+      - '.github/workflows/**'
+
+permissions:
+  contents: read
 
 jobs:
-  analyse:
-    name: Analyze using GitHub CodeQL
+  black:
+    name: Black lint check
     runs-on: ubuntu-latest
 
     steps:
@@ -30,17 +38,25 @@ jobs:
       with:
         python-version: "3.12"
 
-    - name: Initialize CodeQL
-      uses: github/codeql-action/init@v3
-      with:
-        languages: python
-
-    - name: Perform CodeQL Analysis
-      uses: github/codeql-action/analyze@v3
-
     - name: Perform black lint check
       # uses: psf/black@stable
-      uses: psf/black@25.1.0
+      uses: psf/black@26.3.0
+      with:
+        # formatter version, kept independent of the action version
+        version: "25.1.0"
+
+  flake8:
+    name: Flake8 lint check
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v6
+
+    - name: Set up Python environment
+      uses: actions/setup-python@v6
+      with:
+        python-version: "3.12"
 
     - name: Perform flake8 lint check
       uses: py-actions/flake8@v2
