@@ -10,7 +10,13 @@
 
 # avoid importing wildcards, remove unused imports
 from battery import Battery, Cell
-from utils import logger, BATTERY_CAPACITY
+from utils import (
+    logger,
+    AIOBMSBLE_CONNECT_TIMEOUT,
+    AIOBMSBLE_DISCOVERY_TIMEOUT,
+    AIOBMSBLE_STARTUP_TIMEOUT,
+    BATTERY_CAPACITY,
+)
 import os
 import sys
 
@@ -79,6 +85,16 @@ class Generic_AioBmsBle(Battery):
         self._coro_lock = threading.Lock()
         # timeouts (seconds)
         self._run_timeout: int = 10
+        # first connection at driver start (discovery, connect, device info, first sample);
+        # it runs before the D-Bus service exists, so a longer budget blocks nothing else
+        self._startup_timeout: float = AIOBMSBLE_STARTUP_TIMEOUT
+        # BLE advertisement search, passed to BleakScanner.find_device_by_address()
+        self._discovery_timeout: float = AIOBMSBLE_DISCOVERY_TIMEOUT
+        # optional separate limit for establishing the connection, 0 = none
+        self._connect_timeout: float = AIOBMSBLE_CONNECT_TIMEOUT
+        # name and start time of the startup phase currently running, for the timeout log
+        self._startup_phase: str | None = None
+        self._startup_phase_started: float | None = None
         self._grace_timeout: int = 2
         self._cancel_timeout: int = 1
         # track the currently scheduled Future on the background loop
@@ -130,6 +146,22 @@ class Generic_AioBmsBle(Battery):
             logger.debug("aiobmsble: using __aexit__ to close connection")
             await aexit(None, None, None)
             logger.debug("aiobmsble: disconnected via context manager")
+
+    def _begin_startup_phase(self, phase: str | None, durations: dict) -> None:
+        now = time.monotonic()
+        if self._startup_phase is not None and self._startup_phase_started is not None:
+            durations[self._startup_phase] = now - self._startup_phase_started
+        self._startup_phase = phase
+        self._startup_phase_started = now
+
+    async def _find_device(self, timeout: float) -> BLEDevice | None:
+        return await BleakScanner.find_device_by_address(self.address, timeout=timeout)
+
+    async def _connect_with_timeout(self, bms) -> None:
+        if self._connect_timeout > 0:
+            await asyncio.wait_for(self._aiobmsble_connect(bms), timeout=self._connect_timeout)
+        else:
+            await self._aiobmsble_connect(bms)
 
     def _ensure_aiobmsble(self, device: BLEDevice):
         # Instantiate the aiobmsble client once, keep for reuse
@@ -339,9 +371,12 @@ class Generic_AioBmsBle(Battery):
         Return True if success, False for failure
         """
         result = False
+        durations: dict = {}
+        started = time.monotonic()
 
         async def run_async():
-            device: BLEDevice | None = await BleakScanner.find_device_by_address(self.address)
+            self._begin_startup_phase("discovery", durations)
+            device: BLEDevice | None = await self._find_device(self._discovery_timeout)
 
             if device is None:
                 logger.error(f'Battery "{self.BATTERYTYPE}" with MAC "{self.address}" not found. Is it powered on and in range?')
@@ -356,18 +391,22 @@ class Generic_AioBmsBle(Battery):
 
             try:
                 # connect if client exposes a connect method or context manager
-                await self._aiobmsble_connect(self._aiobmsble)
+                self._begin_startup_phase("connection", durations)
+                await self._connect_with_timeout(self._aiobmsble)
 
                 logger.debug("Updating BMS data...")
 
                 info = getattr(self._aiobmsble, "device_info", None)
                 update = getattr(self._aiobmsble, "async_update", None)
 
+                self._begin_startup_phase("device information", durations)
                 if callable(info):
                     self.aiobmsble_info = await info()
 
+                self._begin_startup_phase("first reading", durations)
                 if callable(update):
                     self.aiobmsble_data = await update()
+                self._begin_startup_phase(None, durations)
 
                 logger.debug("BMS info: %s", repr(dict(sorted(self.aiobmsble_info.items())) if self.aiobmsble_info else self.aiobmsble_info))
                 logger.debug("BMS data: %s", repr(dict(sorted(self.aiobmsble_data.items())) if self.aiobmsble_data else self.aiobmsble_data))
@@ -380,8 +419,8 @@ class Generic_AioBmsBle(Battery):
                     await self._aiobmsble_disconnect(self._aiobmsble)
                     return False
 
-            except BleakError as ex:
-                logger.error("Failed to update BMS: %s", type(ex).__name__)
+            except (BleakError, asyncio.TimeoutError) as ex:
+                logger.error("Failed to update BMS during %s: %s", self._startup_phase, type(ex).__name__)
                 try:
                     await self._aiobmsble_disconnect(self._aiobmsble)
                 except Exception:
@@ -389,7 +428,8 @@ class Generic_AioBmsBle(Battery):
                 return False
 
         try:
-            result = self._run_coro(run_async)
+            result = self._run_coro(run_async, timeout=self._startup_timeout)
+            self._log_startup_phases(result, durations, time.monotonic() - started)
 
             # get settings to check if the data is valid and the connection is working
             result = result and self.get_settings()
@@ -416,6 +456,30 @@ class Generic_AioBmsBle(Battery):
                 pass
 
         return result
+
+    def _log_startup_phases(self, result, durations: dict, elapsed: float) -> None:
+        """
+        Log how long each startup phase took, so the AIOBMSBLE_*_TIMEOUT options can be chosen from real values.
+        If the startup timed out, name the phase that was still running.
+        """
+        if result is not None and self._startup_phase is not None and self._startup_phase_started is not None:
+            # the coroutine returned early (e.g. battery not found): report the phase it stopped in
+            durations[f"{self._startup_phase} (not completed)"] = time.monotonic() - self._startup_phase_started
+        timings = ", ".join(f"{phase} {seconds:.2f} s" for phase, seconds in durations.items())
+        if result is None and self._startup_phase is not None and self._startup_phase_started is not None:
+            running = time.monotonic() - self._startup_phase_started
+            if elapsed >= self._startup_timeout:
+                reason = f"did not complete within AIOBMSBLE_STARTUP_TIMEOUT = {self._startup_timeout:g} s"
+            else:
+                reason = "failed (see the error above)"
+            logger.error(
+                f'Battery "{self.BATTERYTYPE}" with MAC "{self.address}": startup {reason}; phase '
+                f"'{self._startup_phase}' was running for {running:.2f} s" + (f" (completed: {timings})" if timings else "")
+            )
+        elif timings:
+            logger.info(f'Battery "{self.BATTERYTYPE}" with MAC "{self.address}" startup phases: {timings}')
+        self._startup_phase = None
+        self._startup_phase_started = None
 
     def unique_identifier(self) -> str:
         """
@@ -491,14 +555,15 @@ class Generic_AioBmsBle(Battery):
         async def _update_async():
             # ensure we have a client, try to find device and connect if not
             if self._aiobmsble is None:
-                device: BLEDevice | None = await BleakScanner.find_device_by_address(self.address)
+                # a reconnect runs inside the per-poll budget, which blocks the main loop: keep the search within it
+                device: BLEDevice | None = await self._find_device(min(self._discovery_timeout, self._run_timeout))
                 if device is None:
                     logger.debug(f"Could not find device {self.address} for refresh")
                     return False
                 self._ensure_aiobmsble(device)
                 if self._aiobmsble is None:
                     return False
-                await self._aiobmsble_connect(self._aiobmsble)
+                await self._connect_with_timeout(self._aiobmsble)
 
             update = getattr(self._aiobmsble, "async_update", None)
             if callable(update):
